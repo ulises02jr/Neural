@@ -126,8 +126,14 @@ class MultiTrackAudio {
   private var players: [String: AVAudioPlayerNode] = [:]
   private var files: [String: AVAudioFile] = [:]
   private var volumes: [String: Float] = [:]
-  // Transposición en vivo: un AVAudioUnitTimePitch por stem transponible (los fijos van directo).
-  private var pitches: [String: AVAudioUnitTimePitch] = [:]
+  // Transposición en vivo con DOS pitch nodes COMPARTIDOS (no uno por stem): las pistas
+  // transponibles se mezclan en busTrans → pitchTrans; las fijas en busFixed → pitchFixed (en 0).
+  // En cada salto solo se ceban 2 nodos (antes 13+), por eso el salto transpuesto ya no tarda.
+  private var busTrans = AVAudioMixerNode()        // mezcla de stems transponibles
+  private var busFixed = AVAudioMixerNode()        // mezcla de stems fijos
+  private var pitchTrans = AVAudioUnitTimePitch()  // transpone el bus transponible
+  private var pitchFixed = AVAudioUnitTimePitch()  // queda en 0 (solo para igualar latencia/sync)
+  private var busConectados = false                // buses ya cableados al engine
   private var fixedIds: Set<String> = []     // stems que NO se transponen (Click/Guía/Batería/Percusión/Loops)
   private var curSemitones: Float = 0        // transposición actual (semitonos)
   private var durationSec: Double = 0
@@ -146,9 +152,13 @@ class MultiTrackAudio {
     stop()
     engine.stop()
     for (_, p) in players { engine.detach(p) }
-    for (_, px) in pitches { engine.detach(px) }
+    if busConectados {
+      engine.detach(busTrans); engine.detach(busFixed)
+      engine.detach(pitchTrans); engine.detach(pitchFixed)
+      busConectados = false
+    }
     players.removeAll(); files.removeAll(); volumes.removeAll()
-    pitches.removeAll(); fixedIds.removeAll()
+    fixedIds.removeAll()
     durationSec = 0
     activarSesion()
 
@@ -192,18 +202,32 @@ class MultiTrackAudio {
 
     group.notify(queue: .main) {
       if self.files.isEmpty { completion(.failure(firstError ?? NSError(domain: "audio", code: -1))); return }
+      // Dos buses compartidos, frescos en cada carga. Formato comun = SR de las pistas, estéreo.
+      let sr = self.files.values.first?.processingFormat.sampleRate ?? 48000
+      let mfmt = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2)!
+      self.busTrans = AVAudioMixerNode(); self.busFixed = AVAudioMixerNode()
+      self.pitchTrans = AVAudioUnitTimePitch(); self.pitchFixed = AVAudioUnitTimePitch()
+      self.pitchTrans.pitch = self.curSemitones * 100.0   // cents (semitono = 100)
+      self.pitchFixed.pitch = 0.0                         // las fijas nunca se transponen
+      self.pitchTrans.bypass = (self.curSemitones == 0)   // en original: bypass → arranque instantaneo
+      self.pitchFixed.bypass = (self.curSemitones == 0)
+      for n in [self.busTrans, self.busFixed] { self.engine.attach(n) }
+      for n in [self.pitchTrans, self.pitchFixed] { self.engine.attach(n) }
+      self.engine.connect(self.busTrans, to: self.pitchTrans, format: mfmt)
+      self.engine.connect(self.pitchTrans, to: self.engine.mainMixerNode, format: mfmt)
+      self.engine.connect(self.busFixed, to: self.pitchFixed, format: mfmt)
+      self.engine.connect(self.pitchFixed, to: self.engine.mainMixerNode, format: mfmt)
+      self.busConectados = true
+      // Cada player entra a SU bus (transponible o fijo). El volumen/mute se queda en el player.
+      var idxT = 0, idxF = 0
       for (id, file) in self.files {
         let player = AVAudioPlayerNode()
         self.engine.attach(player)
-        // TODOS los stems pasan por un pitch node (misma latencia → sincronía perfecta).
-        // Los fijos se quedan en 0 (nunca se transponen); los transponibles siguen a setPitch.
-        let px = AVAudioUnitTimePitch()
-        px.pitch = self.fixedIds.contains(id) ? 0.0 : self.curSemitones * 100.0   // cents (semitono = 100)
-        px.bypass = (self.curSemitones == 0)   // en original: bypass → arranque instantaneo
-        self.engine.attach(px)
-        self.engine.connect(player, to: px, format: file.processingFormat)
-        self.engine.connect(px, to: self.engine.mainMixerNode, format: file.processingFormat)
-        self.pitches[id] = px
+        if self.fixedIds.contains(id) {
+          self.engine.connect(player, to: self.busFixed, fromBus: 0, toBus: idxF, format: file.processingFormat); idxF += 1
+        } else {
+          self.engine.connect(player, to: self.busTrans, fromBus: 0, toBus: idxT, format: file.processingFormat); idxT += 1
+        }
         player.volume = self.volumes[id] ?? 1.0
         self.players[id] = player
       }
@@ -320,16 +344,14 @@ class MultiTrackAudio {
   /// Transposición en vivo: cambia el tono de los stems transponibles (sin tocar los fijos).
   func setPitch(_ semitones: Float) {
     curSemitones = semitones
-    let cents = semitones * 100.0
-    // En tono ORIGINAL (0 semitonos) TODOS los nodos van en bypass: el audio pasa de largo
-    // sin procesarse → entra al instante (el phase-vocoder es lo que tardaba 2-8 s en cargar).
-    // Al transponer se activan TODOS parejo (incluidas las fijas, en pitch 0 pero activas)
-    // para que compartan la misma latencia y no se desincronicen entre si.
+    // En tono ORIGINAL (0 semitonos) ambos nodos van en bypass: el audio pasa de largo sin
+    // procesarse → entra al instante. Al transponer se activan los DOS parejo (el fijo en 0,
+    // solo para igualar latencia) para que las fijas y las transponibles no se desincronicen.
     let bypass = (semitones == 0)
-    for (id, px) in pitches {
-      px.pitch = fixedIds.contains(id) ? 0.0 : cents
-      px.bypass = bypass
-    }
+    pitchTrans.pitch = semitones * 100.0   // cents (semitono = 100)
+    pitchTrans.bypass = bypass
+    pitchFixed.pitch = 0.0
+    pitchFixed.bypass = bypass
   }
 
   func positionSec() -> Double {
