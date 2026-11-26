@@ -913,7 +913,8 @@ public:
         const long long sk = seekTo.exchange (-1);
         if (sk >= 0)
         {
-            for (auto* b : bufferingSources) b->setNextReadPosition (sk);
+            for (auto* m : memSources)       m->setNextReadPosition (sk);   // RAM: salto instantáneo
+            for (auto* b : bufferingSources) b->setNextReadPosition (sk);   // streaming (canción grande)
             for (auto* r : resamplers)       r->flushBuffers();
             const double fr = fileRates.isEmpty() ? 44100.0 : fileRates[0];
             positionOut.store ((long long) (sk * deviceSampleRate / fr));
@@ -4740,6 +4741,8 @@ private:
             seekTo.store (-1);
             autoReqPending.store (0);   // Fase D: limpiar pedido de transición al cambiar de canción
             resamplers.clear();
+            memSources.clear();        // liberar fuentes en RAM antes que sus buffers
+            stemBuffers.clear();
             bufferingSources.clear();
             readerSources.clear();
             fileRates.clear();
@@ -4869,6 +4872,10 @@ private:
         files.addArray (folder.findChildFiles (juce::File::findFiles, false, "*.wav"));
         files.addArray (folder.findChildFiles (juce::File::findFiles, false, "*.flac"));   // tonos transpuestos salen en FLAC
         files.sort();
+        // 1ª pasada: abrir readers válidos y medir el tamaño total (por si cabe en RAM).
+        juce::Array<juce::AudioFormatReader*> readers;
+        juce::Array<juce::File> okFiles;
+        long long totalSamples = 0;
         for (auto& f : files)
         {
             if (f.getFileName().startsWithChar ('.')) continue;
@@ -4876,13 +4883,45 @@ private:
             if (! curFamFiles.isEmpty() && ! curFamFiles.contains (f.getFileName())) { f.deleteFile(); continue; }
             auto* reader = formatManager.createReaderFor (f);
             if (reader == nullptr) continue;
+            readers.add (reader); okFiles.add (f);
+            totalSamples += (long long) reader->lengthInSamples;
+        }
+        // ¿Cabe la canción COMPLETA en RAM? (stereo float = 2*4 bytes/muestra). Así los saltos
+        // en vivo, loops y transiciones son INSTANTÁNEOS (no se lee/descomprime del disco al
+        // saltar). Tope ~25% de la RAM física (máx 1.5 GB); si no cabe (canción enorme), se usa
+        // el streaming con pre-carga de siempre para no agotar memoria en iPads chicos.
+        const long long bytesRAM = totalSamples * 2LL * (long long) sizeof (float);
+        const long long ramMB    = (long long) juce::SystemStats::getMemorySizeInMegabytes();
+        const long long capMB    = juce::jlimit<long long> (256, 1500, ramMB / 4);
+        songInRam = (totalSamples > 0) && (bytesRAM <= capMB * 1024LL * 1024LL);
+
+        for (int k = 0; k < readers.size(); ++k)
+        {
+            auto* reader = readers.getUnchecked (k);
+            const auto& f = okFiles.getReference (k);
+            const int len = (int) reader->lengthInSamples;
             lengthSamples = juce::jmax (lengthSamples, (long long) reader->lengthInSamples);
             fileRates.add (reader->sampleRate > 0 ? reader->sampleRate : 44100.0);
-            auto* rs = new juce::AudioFormatReaderSource (reader, true);
-            rs->setLooping (false);
-            readerSources.add (rs);
-            bufferingSources.add (new juce::BufferingAudioSource (rs, readThread, false, 240000, 2));  // ~5s de pre-carga por stem (canciones largas/pesadas)
-            resamplers.add (new juce::ResamplingAudioSource (bufferingSources.getLast(), false, 2));
+            if (songInRam)
+            {
+                // Decodificar el stem completo a RAM (siempre 2 canales; el mono se duplica).
+                auto* buf = new juce::AudioBuffer<float> (2, juce::jmax (1, len));
+                buf->clear();
+                reader->read (buf, 0, len, 0, true, reader->numChannels > 1);
+                if (reader->numChannels < 2 && len > 0) buf->copyFrom (1, 0, *buf, 0, 0, len);
+                stemBuffers.add (buf);
+                memSources.add (new juce::MemoryAudioSource (*buf, false, false));
+                resamplers.add (new juce::ResamplingAudioSource (memSources.getLast(), false, 2));
+                delete reader;   // ya está en RAM; el reader no se necesita más
+            }
+            else
+            {
+                auto* rs = new juce::AudioFormatReaderSource (reader, true);   // toma posesión del reader
+                rs->setLooping (false);
+                readerSources.add (rs);
+                bufferingSources.add (new juce::BufferingAudioSource (rs, readThread, false, 240000, 2));  // ~5s de pre-carga por stem
+                resamplers.add (new juce::ResamplingAudioSource (bufferingSources.getLast(), false, 2));
+            }
             trackNames.add (f.getFileNameWithoutExtension().replaceCharacter ('_', ' '));
             { const int fi = curFamFiles.indexOf (f.getFileName()); trackServerFam.add (fi >= 0 ? curFamNames[fi] : juce::String()); }
             auto nm = f.getFileNameWithoutExtension();
@@ -4961,6 +5000,8 @@ private:
             seekTo.store (-1);
             autoReqPending.store (0);   // Fase D: limpiar pedido de transición al cambiar de canción
             resamplers.clear();
+            memSources.clear();        // liberar fuentes en RAM antes que sus buffers
+            stemBuffers.clear();
             bufferingSources.clear();
             readerSources.clear();
             fileRates.clear();
@@ -5757,6 +5798,8 @@ private:
             const juce::ScopedLock tl (tailLock);
             readerSources2.swapWith (readerSources);       // el grafo actual (saliente) va a la cola
             bufferingSources2.swapWith (bufferingSources);
+            memSources2.swapWith (memSources);             // RAM: la memoria de la saliente va a la cola
+            stemBuffers2.swapWith (stemBuffers);
             resamplers2.swapWith (resamplers);
             fileRates2.swapWith (fileRates);
             // Marcar las pistas de click de la saliente para NO sonarlas en la cola
@@ -7028,6 +7071,12 @@ private:
     juce::OwnedArray<juce::AudioFormatReaderSource> readerSources2;
     juce::OwnedArray<juce::BufferingAudioSource> bufferingSources2;
     juce::OwnedArray<juce::ResamplingAudioSource> resamplers2;
+    // Stems decodificados en RAM (saltos/loops/transiciones instantáneos). Grafo actual y saliente.
+    bool songInRam = false;
+    juce::OwnedArray<juce::AudioBuffer<float>> stemBuffers;
+    juce::OwnedArray<juce::MemoryAudioSource>  memSources;
+    juce::OwnedArray<juce::AudioBuffer<float>> stemBuffers2;
+    juce::OwnedArray<juce::MemoryAudioSource>  memSources2;
     juce::Array<double> fileRates2;
     juce::CriticalSection tailLock;                // protege el segundo grafo (aparte de graphLock)
     std::atomic<bool> tailActive { false };        // hay cola sonando (fade-out)
